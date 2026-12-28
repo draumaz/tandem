@@ -1,0 +1,1 @@
+-keep class xyz.draumaz.tandem.RadioService { *; }
