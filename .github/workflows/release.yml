@@ -1,0 +1,58 @@
+name: Release
+
+# Stage a locally signed APK as a draft before pushing the version tag.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Fetch the signed APK from the matching draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          apk="tandem-$GITHUB_REF_NAME.apk"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -es --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" --arg apk "$apk" '
+              [ .[][] | select(.draft and .tag_name == $tag and .target_commitish == $sha) ]
+              | if length == 1 and (.[0].assets | length) == 1 and .[0].assets[0].name == $apk
+                then .[0] else error("Expected one signed APK in the draft for this commit") end
+            ' > "$RUNNER_TEMP/draft.json"
+          asset=$(jq -r '.assets[0].id' "$RUNNER_TEMP/draft.json")
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$apk"
+
+      - name: Verify APK signature, package and version
+        run: scripts/verify-apk.sh "tandem-$GITHUB_REF_NAME.apk" "$GITHUB_REF_NAME"
+
+      - name: Publish verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          draft="$RUNNER_TEMP/draft.json"
+          release="repos/$GITHUB_REPOSITORY/releases/$(jq -r .id "$draft")"
+          apk="tandem-$GITHUB_REF_NAME.apk"
+          digest=$(sha256sum "$apk" | cut -d' ' -f1)
+          gh api "$release" | jq -e --slurpfile before "$draft" --arg hash "sha256:$digest" '
+            .draft and .tag_name == $before[0].tag_name and .target_commitish == $before[0].target_commitish
+            and (.assets | length) == 1 and .assets[0].id == $before[0].assets[0].id
+            and .assets[0].name == $before[0].assets[0].name and .assets[0].digest == $hash
+          '
+          gh api -X PATCH "$release" -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
+          echo "SHA-256 for $apk: $digest" >> "$GITHUB_STEP_SUMMARY"
